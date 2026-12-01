@@ -28,8 +28,11 @@ internal static class MigrationFiles
         {
             try
             {
-                if ((File.GetAttributes(item) & FileAttributes.ReparsePoint) != 0)
+                var attributes = File.GetAttributes(item);
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("所选路径含符号链接或重解析点，已停止操作。");
+                if (item != full && (attributes & FileAttributes.Directory) == 0)
+                    throw new IOException("迁移路径的上级位置被普通文件占用。");
             }
             catch (FileNotFoundException) { }
             catch (DirectoryNotFoundException) { }

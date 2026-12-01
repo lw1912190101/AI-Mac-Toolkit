@@ -28,8 +28,35 @@ public static class StorageTests
     public static void Run(string tempDirectory)
     {
         string root = Directory.CreateDirectory(Path.Combine(tempDirectory, "storage-" + Guid.NewGuid().ToString("N"))).FullName;
-        try { FileFixtures(root); Snapshots(root); }
+        try { Catalog(root); FileFixtures(root); Snapshots(root); }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static void Catalog(string root)
+    {
+        string home = Path.Combine(root, "user");
+        string local = Path.Combine(home, "AppData", "Local"), roaming = Path.Combine(home, "AppData", "Roaming");
+        string programs = Path.Combine(local, "Programs"), store = Path.Combine(root, "WindowsApps");
+        const string family = "OpenAI.Codex_2p2nqsd0c76g0";
+        string state = Path.Combine(local, "Packages", family);
+        string real = Path.Combine(store, "OpenAI.Codex_1.0.0.0_x64__2p2nqsd0c76g0");
+        string impostor = Path.Combine(local, "Packages", "OpenAI.Codex_unrelated");
+        string otherInstall = Path.Combine(store, "OpenAI.Codex_unrelated");
+        string antigravity = Path.Combine(programs, "Antigravity IDE");
+        string buddy = Path.Combine(roaming, "WorkBuddy");
+        string homeOverride = Path.Combine(root, "custom-codex-home");
+        foreach (string path in new[] { state, real, impostor, otherInstall, antigravity, buddy, homeOverride })
+            Directory.CreateDirectory(path);
+        var roots = StorageCatalog.DiscoverIn(home, local, roaming, [programs],
+            name => name == family ? [real] : [], variable => variable == "CODEX_HOME" ? homeOverride : null, CancellationToken.None);
+        Expect(roots.Any(p => p.Id == "codex" && p.Path == real && p.Category == "application") &&
+               roots.Any(p => p.Id == "codex" && p.Path == state) && roots.Any(p => p.Id == "codex" && p.Path == homeOverride),
+               "registered Store path, exact family data and configured Codex home are recognized");
+        Expect(!roots.Any(p => p.Path == impostor || p.Path == otherInstall), "unrelated packages are excluded");
+        Expect(roots.Any(p => p.Id == "antigravity" && p.Path == antigravity) && roots.Any(p => p.Id == "workbuddy" && p.Path == buddy),
+               "per-user Antigravity installation and WorkBuddy profile");
+        Expect(StorageCatalog.StorePackages.Installations("AIToolkit.StorageFixture_2p2nqsd0c76g0").Count == 0,
+               "native package-family lookup is available on the Windows host");
     }
 
     private static void FileFixtures(string work)

@@ -88,6 +88,25 @@ public sealed class MigrationService
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool OpenProcessToken(SafeProcessHandle process, uint desiredAccess, out SafeAccessTokenHandle token);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern bool MoveFileExW(string source, string destination, uint flags);
+
+    private static void MoveDurably(string source, string destination, bool replace = false)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            File.Move(source, destination, replace);
+            return;
+        }
+        // WRITE_THROUGH, with REPLACE_EXISTING only for our atomic journal update.
+        // Omitting COPY_ALLOWED ensures a data switch never becomes a cross-volume copy.
+        if (!MoveFileExW(source, destination, 8u | (replace ? 1u : 0u)))
+        {
+            var error = new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            throw new IOException("无法在同一卷安全移动迁移文件。", error);
+        }
+    }
+
     private void RequireSupportedRoots() => MigrationFiles.CheckOverrides(home,
         checkProcesses ? Environment.GetEnvironmentVariable("CODEX_HOME") : null,
         checkProcesses ? Environment.GetEnvironmentVariable("CODEX_SQLITE_HOME") : null);
@@ -125,7 +144,7 @@ public sealed class MigrationService
                 throw new IOException("备份期间源文件发生变化，未发布备份。");
             MigrationArchive.Read(partial, password);
             MigrationFiles.SafePath(output);
-            File.Move(partial, output);
+            MoveDurably(partial, output);
         }
         finally { if (File.Exists(partial)) File.Delete(partial); }
         return $"已创建加密备份，重新打开核验通过。\n{output}\n\n源机与备份核验一致：\n{Counts(manifest.Files)}\n\n{Scope}";
@@ -200,7 +219,7 @@ public sealed class MigrationService
                 JsonSerializer.Serialize(output, j);
                 output.Flush(true);
             }
-            File.Move(tmp, file, true);
+            MoveDurably(tmp, file, true);
         }
         finally { if (File.Exists(tmp)) File.Delete(tmp); }
     }
@@ -272,10 +291,10 @@ public sealed class MigrationService
                 if ((File.Exists(target) ? Digest(target) : null) != entry.Original || Directory.Exists(target))
                     throw new IOException("目标在预览后发生变化，已停止恢复。");
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                if (entry.Original != null) File.Move(target, Slot(j, "original", i));
+                if (entry.Original != null) MoveDurably(target, Slot(j, "original", i));
                 TestCheckpoint?.Invoke("original", i);
                 MigrationFiles.SafePath(target);
-                File.Move(Slot(j, "stage", i), target);
+                MoveDurably(Slot(j, "stage", i), target);
                 TestCheckpoint?.Invoke("installed", i);
             }
             RequireIdle();
@@ -331,10 +350,10 @@ public sealed class MigrationService
             if (!hasPrior && File.Exists(Slot(j, "stage", i))) continue; // This new file was never installed.
             if (File.Exists(target))
             {
-                if (!File.Exists(after)) File.Move(target, after);
+                if (!File.Exists(after)) MoveDurably(target, after);
                 else if (hasPrior) throw new IOException("目标和撤销后副本同时存在，已保留两者。");
             }
-            if (hasPrior) File.Move(prior, target);
+            if (hasPrior) MoveDurably(prior, target);
             TestCheckpoint?.Invoke("reversed", i);
         }
         j.Phase = undo ? "undone" : "aborted";

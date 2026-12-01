@@ -46,6 +46,12 @@ internal static class StorageCatalog
         var prefixes = new[] { Path.Combine(local, "Programs"),
                                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
                                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) };
+        return DiscoverIn(home, local, roaming, prefixes, StorePackages.Installations, Environment.GetEnvironmentVariable, cancellation);
+    }
+
+    internal static List<StorageLocation> DiscoverIn(string home, string local, string roaming, string[] prefixes,
+        Func<string, List<string>> installations, Func<string, string?> environment, CancellationToken cancellation)
+    {
         var roots = new List<StorageLocation>();
         var localDrives = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         foreach (var product in Products)
@@ -75,7 +81,7 @@ internal static class StorageCatalog
                 foreach (string program in product.Programs) Add(Path.Combine(prefix, program), "application");
             foreach (string family in product.StoreFamilies ?? [])
             {
-                foreach (string install in StorePackages.Installations(family)) Add(install, "application", true);
+                foreach (string install in installations(family)) Add(install, "application", true);
                 var state = Path.Combine(local, "Packages", family);
                 Add(state, "data");
                 Add(Path.Combine(state, "TempState"), "cache");
@@ -95,7 +101,7 @@ internal static class StorageCatalog
             foreach (string package in product.Npm ?? [])
                 Add(Path.Combine(roaming, "npm", "node_modules", package), "application");
             var variable = product.Id switch { "codex" => "CODEX_HOME", "ollama" => "OLLAMA_MODELS", _ => null };
-            if (variable != null && Environment.GetEnvironmentVariable(variable) is { Length: > 0 } value)
+            if (variable != null && environment(variable) is { Length: > 0 } value)
             {
                 string path;
                 try { path = StorageScanner.Normalize(value); } catch (ArgumentException) { continue; }
@@ -108,7 +114,7 @@ internal static class StorageCatalog
 
     // Ask the OS for packages registered to this user. Never enumerate the
     // protected WindowsApps parent or trust a similarly named install folder.
-    private static class StorePackages
+    internal static class StorePackages
     {
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern int GetPackagesByPackageFamily(string family, ref uint count, IntPtr names,

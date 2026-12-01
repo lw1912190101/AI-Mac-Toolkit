@@ -23,6 +23,8 @@ Get-FileHash .\AI-Toolkit-Windows-x64.zip -Algorithm SHA256
 
 首次完成扫描会保存基准，之后可查看各软件及目录的增减。只有两次都能完整计量、且范围一致的目录才进入增减合计。快照和手动添加的路径存放在当前账户的 `%LOCALAPPDATA%\AI-Mac-Toolkit\Windows`。
 
+![Windows 空间盘点界面，图中为测试数据](../Docs/windows-storage.png)
+
 ## 在两台 Windows 电脑之间迁移
 
 1. 在旧电脑退出 Codex、Antigravity 及相关命令行会话。在“备份与迁移”中创建 `.aitbackup`，设置密码并妥善保存。备份会统计支持的本地文件，并在写完后重新打开核验。

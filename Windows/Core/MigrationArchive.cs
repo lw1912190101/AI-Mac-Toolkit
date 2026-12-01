@@ -159,6 +159,11 @@ internal static class MigrationArchive
                 throw new InvalidDataException("备份清单含不支持或重复的聊天文件。");
             total = checked(total + file.Size);
         }
+        foreach (var name in names)
+        {
+            for (int cut = name.IndexOf('/'); cut >= 0; cut = name.IndexOf('/', cut + 1))
+                if (names.Contains(name[..cut])) throw new InvalidDataException("备份清单的文件与目录位置发生冲突。");
+        }
         if (total > input.Length - input.Position) throw new InvalidDataException("备份被截断。");
         using var identity = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         identity.AppendData(frames.Header);
