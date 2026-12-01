@@ -1,0 +1,26 @@
+This application distributes a reduced CPython 3.13.18 runtime for each
+of arm64 and x86_64. The executable and standard-library sources come from
+Astral's python-build-standalone release 20261124.
+
+Upstream release
+https://github.com/astral-sh/python-build-standalone/releases/tag/20261124
+
+Source build recipes and dependency source locations
+https://github.com/astral-sh/python-build-standalone/tree/20261124
+https://github.com/astral-sh/python-build-standalone/blob/20261124/pythonbuild/downloads.json
+https://www.python.org/downloads/release/python-31318/
+
+SHA-256 of the install_only_stripped.tar.gz inputs
+296f0903cccda15a5c9d3d8393cd2204718aeffd9b095a00f812d75c7b1c0967  aarch64-apple-darwin
+bb16e167ec9e38368118ce3e43ba2c7852fea2cdba16e1852555a8997747f78a  x86_64-apple-darwin
+
+Python-LICENSE.txt is the license distributed with the Python standard
+library. The LICENSE.*.txt files are the upstream notices included under
+python/licenses/ in the full release archive
+cpython-3.13.18+20261124-aarch64-apple-darwin-pgo+lto-full.tar.zst
+(SHA-256 cbb424442f2f04454984a85c260ec56dcb99b1af3fdafa16c03f492d92212f35).
+
+The packaging script copies the standalone interpreter, archives the
+selected .py standard-library files, and applies a new ad-hoc code
+signature. The application backend and Swift sources are distributed
+separately from the embedded interpreter.

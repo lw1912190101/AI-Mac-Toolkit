@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>空间盘点 · AI 空间与迁移</title><link rel="stylesheet" href="style.css"><script src="app.js" defer></script>
+</head><body>
+<svg aria-hidden="true" class="defs" xmlns="http://www.w3.org/2000/svg"><defs>
+<symbol id="layers" viewBox="0 0 24 24"><path d="m3 7 9-4 9 4-9 4-9-4Zm0 5 9 4 9-4M3 17l9 4 9-4"/></symbol>
+<symbol id="plus" viewBox="0 0 24 24"><path d="M3 8V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8Z"/><path d="M12 10v7m-3.5-3.5h7"/></symbol>
+<symbol id="refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-.9 6M20 4v6h-6"/></symbol>
+<symbol id="stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+<symbol id="info-mark" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v.2"/></symbol>
+<symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/></symbol>
+<symbol id="chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+<symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+<symbol id="folder" viewBox="0 0 24 24"><path d="M3 18V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
+<symbol id="drive" viewBox="0 0 24 24"><path d="m5 5-3 9v4a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-4l-3-9H5Zm-3 9h20m-5 3h1"/></symbol>
+</defs></svg>
+<main>
+  <section class="heading"><div><h1>空间概览</h1><div id="status" role="status">正在准备本机扫描…</div></div>
+  <div class="workspace-controls"><div class="segmented" aria-label="大小统计方式"><button data-mode="allocated" aria-pressed="true">磁盘占用</button><button data-mode="logical" aria-pressed="false">逻辑大小</button></div><div class="actions"><button class="button" id="add"><svg><use href="#plus"/></svg>添加目录</button><button class="button primary" id="scan"><svg><use id="scan-icon" href="#refresh"/></svg><span id="scan-label">开始扫描</span></button></div></div></section>
+  <section class="summary" aria-label="占用总览">
+    <div class="summary-left"><div class="subhead"><svg><use href="#drive"/></svg><span id="total-label">磁盘占用合计</span></div><div id="total" class="big-value">—</div><span class="countline" id="scope-count">正在识别软件和目录</span></div>
+    <div class="breakdown"><div class="breakdown-title">占用构成<button id="info" class="icon-btn" aria-label="查看统计说明" title="统计说明"><svg><use href="#info-mark"/></svg></button></div>
+    <div id="overall-bar" class="bar overall"></div><div id="legend"></div></div>
+  </section>
+  <section class="inventory"><div class="inventory-toolbar"><div class="inventory-title"><h2>软件明细</h2><span id="app-count">—</span></div>
+    <div class="filters"><label class="search"><svg><use href="#search"/></svg><input id="query" type="search" placeholder="搜索软件" aria-label="搜索软件"></label><label class="sort"><select id="sort" aria-label="软件排序"><option value="size">占用从大到小</option><option value="name">按名称排序</option></select><svg><use href="#down"/></svg></label></div></div>
+    <div class="table"><div class="table-head row-grid"><span>软件名称</span><span>占用构成</span><span class="num" id="size-head">磁盘占用</span><span></span></div><div id="rows"></div></div>
+  </section>
+</main>
+<dialog id="detail"><div class="dialog-top"><span>软件详情</span><button class="icon-btn close" aria-label="关闭详情"><svg><use href="#close"/></svg></button></div><div id="detail-body"></div></dialog>
+<dialog id="help"><div class="dialog-top"><h2>统计说明</h2><button class="icon-btn close" aria-label="关闭说明"><svg><use href="#close"/></svg></button></div><div class="help-body">
+<h3>两种大小有什么区别？</h3><p>磁盘占用按文件系统分配的块数计算。逻辑大小按文件记录的长度计算。压缩文件和稀疏文件可能让两者相差很大。界面使用十进制单位，1 GB 等于 10 亿字节。</p>
+<h3>哪些目录会计入？</h3><p>扫描当前用户可访问的软件本体和已识别的数据位置。专用缓存、日志和模型目录单独归类，数据目录中的其他文件归入用户数据。项目目录与自定义模型库可用“添加目录”单独计量。</p>
+<h3>重复文件怎样计数？</h3><p>嵌套目录只统计一次。硬链接只计入首次遇到的位置。扫描保留符号链接本身的大小，跳过其目标。APFS 克隆文件可能共享数据块，因此合计值与实际可释放空间可能不同。</p>
+<h3>软件识别范围</h3><p id="supported"></p>
+</div></dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>
