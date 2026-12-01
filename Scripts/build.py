@@ -108,7 +108,7 @@ def bundle_runtime(arch, resources):
                                      source.extractfile(member).read(),
                                      compress_type=zipfile.ZIP_DEFLATED, compresslevel=7)
     binary.chmod(0o755)
-    run("/usr/bin/lipo", "-verify_arch", arch, binary)
+    run("/usr/bin/lipo", binary, "-verify_arch", arch)
     sign(binary, IDENTIFIER + ".runtime." + arch)
     run("/usr/bin/codesign", "--verify", "--strict", binary)
     if platform.machine() == arch:
@@ -173,7 +173,7 @@ def assemble(stage, version, repository):
     executable = executables / "AIToolkit"
     run("/usr/bin/lipo", "-create", *binaries, "-output", executable)
     for arch in RUNTIMES:
-        run("/usr/bin/lipo", "-verify_arch", arch, executable)
+        run("/usr/bin/lipo", executable, "-verify_arch", arch)
     sign(app, IDENTIFIER)
     run("/usr/bin/codesign", "--verify", "--deep", "--strict", app)
     return app
