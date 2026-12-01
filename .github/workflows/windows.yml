@@ -1,0 +1,123 @@
+name: Windows build, test and release
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['Windows/**', '.github/workflows/windows.yml']
+  push:
+    branches: [main, windows-port]
+    tags: ['windows-v[0-9]+.[0-9]+.[0-9]+']
+    paths: ['Windows/**', '.github/workflows/windows.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Test storage, migration and release selection
+        run: |
+          if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne '${{ matrix.arch }}') { throw 'Unexpected runner architecture' }
+          dotnet run -c Release --project Windows/Tests
+      - name: Exercise both desktop workspaces
+        run: |
+          $env:AI_TOOLKIT_SMOKE_IMAGES = (New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/screens").FullName
+          dotnet run --no-build -c Release --project Windows/Tests -- --ui-smoke
+      - name: Save test images
+        uses: actions/upload-artifact@v4
+        with:
+          name: screens-${{ matrix.arch }}
+          path: ${{ runner.temp }}/screens/*.png
+          if-no-files-found: warn
+          retention-days: 3
+      - name: Package self-contained application
+        run: |
+          $version = ([xml](Get-Content -Raw Windows/Directory.Build.props)).Project.PropertyGroup.Version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "windows-v$version") { throw 'Tag and application version differ' }
+          ./Windows/Scripts/Package.ps1 -Architecture ${{ matrix.arch }} -Repository $env:GITHUB_REPOSITORY -Version $version
+      - name: Launch the executable from the ZIP
+        run: |
+          $destination = Join-Path $env:RUNNER_TEMP 'zip-launch'
+          Expand-Archive Windows/artifacts/AI-Toolkit-Windows-${{ matrix.arch }}.zip $destination
+          $app = Start-Process (Join-Path $destination 'AI-Toolkit-Windows.exe') -PassThru
+          try {
+            $deadline = [datetime]::UtcNow.AddSeconds(90)
+            do {
+              Start-Sleep -Milliseconds 500
+              $app.Refresh()
+              if ($app.HasExited) { throw "Desktop application exited early ($($app.ExitCode))" }
+              if ($app.MainWindowHandle -ne 0 -and $app.MainWindowTitle -like '*AI*') { break }
+              if ([datetime]::UtcNow -gt $deadline) { throw 'Desktop window did not open' }
+            } while ($true)
+            Write-Host "Opened $($app.MainWindowTitle)"
+          } finally {
+            if (!$app.HasExited) { Stop-Process -Id $app.Id -Force }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zip-${{ matrix.arch }}
+          path: Windows/artifacts/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  release:
+    needs: windows
+    if: startsWith(github.ref, 'refs/tags/windows-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: zip-*
+          path: dist
+          merge-multiple: true
+      - name: Publish the two tested packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -eu
+          cd dist
+          x64=AI-Toolkit-Windows-x64.zip
+          arm=AI-Toolkit-Windows-arm64.zip
+          sums=SHA256SUMS-Windows.txt
+          sha256sum "$x64" "$arm" > "$sums"
+          tag="$GITHUB_REF_NAME"
+          if existing=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ "$existing" == true ]]; then
+              gh release upload "$tag" "$x64" "$arm" "$sums" --clobber
+              gh release edit "$tag" --draft=false --latest=false
+            else
+              gh release download "$tag" --dir published -p "$x64" -p "$arm" -p "$sums"
+              (cd published && sha256sum -c "$sums")
+            fi
+          else
+            gh release create "$tag" "$x64" "$arm" "$sums" --verify-tag --latest=false --title "AI 空间与迁移 · Windows ${tag#windows-v}" --notes-file ../Windows/ReleaseNotes.md
+          fi

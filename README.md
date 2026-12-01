@@ -1,8 +1,12 @@
 # AI 空间与迁移
 
-一个中文 macOS 工具，用于查看本地 AI 软件占了多少空间，并在两台 Mac 之间迁移 Codex 与 Antigravity 的聊天、附件和项目。
+用中文查看本地 AI 软件的磁盘占用，并在同一平台的两台电脑之间备份、核验和恢复 Codex 与 Antigravity 聊天数据。
 
-**[下载最新正式版](https://github.com/lw1912190101/AI-Mac-Toolkit/releases/latest)** · macOS 13 或更高版本 · Apple 芯片和 Intel · 内置运行环境
+**[下载 macOS 正式版](https://github.com/lw1912190101/AI-Mac-Toolkit/releases/latest)** · macOS 13 或更高版本 · Apple 芯片和 Intel · 内置运行环境
+
+**[下载 Windows 正式版](https://github.com/lw1912190101/AI-Mac-Toolkit/releases?q=windows-v)** · x64 / ARM64 便携版 · [Windows 使用与构建说明](Windows/README.md)
+
+以下为 macOS 版说明。
 
 ![备份与迁移工作区，窗口右上角是检查更新按钮](Docs/migration.png)
 

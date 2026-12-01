@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationIcon>App.ico</ApplicationIcon>
+    <AssemblyName>AI-Toolkit-Windows</AssemblyName>
+    <Product>AI 空间与迁移</Product>
+    <Description>AI 空间与迁移 Windows 版</Description>
+    <RootNamespace>AIToolkit.Windows</RootNamespace>
+    <GitHubRepository Condition="'$(GitHubRepository)' == ''">lw1912190101/AI-Mac-Toolkit</GitHubRepository>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/AIToolkit.Core.csproj" />
+    <AssemblyMetadata Include="GitHubRepository" Value="$(GitHubRepository)" />
+  </ItemGroup>
+</Project>
