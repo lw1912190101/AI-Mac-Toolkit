@@ -11,6 +11,7 @@ import sys
 
 # Isolated Python deliberately omits the script directory from its module path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import acceptance
 from archive_engine import create_archive, verify_archive
 from history_check import human_summary, inspect_history
 from image_store import INNER, new_image, open_image
@@ -18,7 +19,7 @@ from profiles import (APP_IDS, inside, known_projects, require_idle, size_of,
                       sources, state_dir, sync_required, targets)
 from project_paths import project_targets, project_target_from_journal
 from restore_engine import (list_restores, preview_restore, recover_pending,
-                            restore_archive, undo_restore)
+                            restore_archive, save_acceptance_checks, undo_restore)
 
 
 def emit(**message):
@@ -104,9 +105,15 @@ def backup(req,home,log):
     meta = {"profile_version": 1, "source_home": str(home), "source_arch": platform.machine(),
             "source_os": platform.mac_ver()[0], "created": datetime.now(timezone.utc).isoformat(),
             "apps": apps, "extra_projects": extra, "omissions": omissions, "source_paths": {k:str(p) for k,p in roots.items()}}
+    log("在旧 Mac 的原始目录中盘点聊天和可识别附件。")
+    source_history = inspect_history(roots, log)
+    source_stage = acceptance.measure(roots, source_history)
+    meta["source_evidence"] = {"version": 1, "stage": source_stage}
+    require_idle(roots)
     def seal(payload, info):
         require_idle(roots)
-        info["history"] = inspect_history(payload, log)
+        info["history"] = inventory_guard(payload, source_history, log)
+        acceptance.check_source(info, acceptance.measure(payload, info["history"]))
         meta["history"] = info["history"]
         if not info["history"]:
             raise ValueError("迁移范围内没有可识别的聊天目录。请核对数据位置。")
@@ -123,7 +130,7 @@ def inventory_guard(paths, expected, log):
     result = inspect_history(paths, log)
     if not expected or result != expected:
         raise ValueError("聊天文件、索引行数或会话 ID 摘要与创建备份时不一致。校验未通过。")
-    return human_summary(result)
+    return result
 
 
 def preview_key(archive, mapping):
@@ -170,11 +177,14 @@ def read_or_restore(action,req,home,log):
         if meta.get("profile_version") != 1 or not isinstance(meta.get("history"),dict):
             raise ValueError("迁移映像缺少本版本的聊天盘点信息。")
         payload = {k:archive / "payload" / k for k in manifest["roots"]}
-        history = inventory_guard(payload, meta["history"], log)
+        verified_history = inventory_guard(payload, meta["history"], log)
+        image_stage = acceptance.measure(payload, verified_history)
+        report = acceptance.report_for_image(meta, acceptance.check_source(meta, image_stage), image_stage)
+        history = human_summary(verified_history)
         if meta.get("omissions"):
             history += "\n\n备份时未纳入的附属数据：\n" + "\n".join(meta["omissions"])
         if action == "verify":
-            return {"summary": f"备份已通过文件与聊天核验。\n{image}\n\n{history}"}
+            return {"summary": f"备份已通过文件与聊天核验。\n{image}\n\n{history}\n\n" + acceptance.stage_text(report)}
         extra_mapping = project_targets(home, meta, manifest["roots"])
         mapping = targets(home, set(manifest["roots"]) - set(extra_mapping))
         mapping.update(extra_mapping)
@@ -200,18 +210,23 @@ def read_or_restore(action,req,home,log):
         if req.get("allow_replace") is not True or not hmac.compare_digest(req.get("preview_token",""), token):
             raise ValueError("备份、目标目录或确认信息已有变化，请重新预览并核对恢复范围。")
         require_idle(mapping)
+        report["samples"] = acceptance.sample_chats(payload.get("codex_home"))
         def post_install(installed):
             require_idle(mapping)
-            inventory_guard(installed, meta["history"], log)
+            target_history = inventory_guard(installed, meta["history"], log)
+            target_stage = acceptance.measure(installed, target_history)
+            if target_stage["counts"] != image_stage["counts"]:
+                raise ValueError("已安装的会话或附件计数与已核验映像不符，正在回滚。")
             require_idle(mapping)
+            return target_stage
         result = restore_archive(archive, mapping, state, allow_replace=True, log=log,
                                  before_commit=lambda: require_idle(mapping), after_install=post_install,
-                                 verified_manifest=manifest)
+                                 verified_manifest=manifest, acceptance=report)
         apps = [str(p) for key,p in mapping.items() if key in APP_IDS]
         lines = [f"恢复事务 {result['transaction_id']} 已完成。", history]
         if apps:
             lines += ["请从以下位置启动迁入的软件，再用原账号检查最近、早期及归档聊天：", *apps]
-        lines += ["验收前请保留旧 Mac 和加密映像。已存在的数据可在“恢复管理”中找回。"]
+        lines += ["请打开“恢复管理 → 迁移验收报告”，逐项检查聊天和附件并保存结果。验收前请保留旧 Mac 和加密映像。"]
         if "codex_cli_package" in mapping:
             lines += ["独立 Codex CLI 入口：", str(mapping["codex_cli_package"] / "bin/codex")]
         if result["backup_paths"]:
@@ -227,17 +242,15 @@ def manage(action,home,log):
     records = list_restores(state)
     if action == "status":
         if not records:
-            return {"summary":"这台 Mac 还没有恢复记录。"}
-        statuses = {"committed":"已完成","undone":"已撤销","aborted":"已回滚","staging":"暂存中",
-                    "committing":"切换中","rolling_back":"回滚中","undoing":"撤销中"}
+            return {"summary":"这台 Mac 还没有恢复记录。", "reports": []}
         lines = []
         for entry in records:
             lines.append(f"{datetime.fromtimestamp(entry['created']):%Y-%m-%d %H:%M}　"
-                         f"{statuses.get(entry['status'],entry['status'])}　{entry['transaction_id']}")
+                         f"{acceptance.STATUS_LABELS[entry['status']]}　{entry['transaction_id']}")
             for key in ("backup_paths","preserved_paths"):
                 if entry[key]:
                     lines.append(_text_paths(entry[key]))
-        return {"summary":"\n".join(lines)}
+        return {"summary":"\n".join(lines), "reports": [acceptance.presentation(r) for r in records]}
     relevant = [r for r in records if r["status"] not in ("aborted","undone","committed")]
     if action == "undo":
         if relevant:
@@ -277,6 +290,9 @@ def dispatch(action,req,home=None,log=log):
         return read_or_restore(action,req,home,log)
     if action in ("undo","recover","status"):
         return manage(action,home,log)
+    if action == "save_acceptance":
+        save_acceptance_checks(state_dir(home), req.get("transaction_id"), req.get("revision"), req.get("checks"))
+        return manage("status", home, log)
     raise ValueError("未知操作。")
 
 

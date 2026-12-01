@@ -13,4 +13,8 @@ test_dir="$(mktemp -d)"
 trap 'rm -rf "$test_dir"' EXIT
 xcrun swiftc -D UPDATE_CHECKER_TESTING Sources/Updates.swift Tests/UpdatesTests.swift -o "$test_dir/UpdatesTests"
 "$test_dir/UpdatesTests"
+xcrun swiftc Sources/{AppCatalog,StorageScanner,Measurement,Snapshots}.swift Tests/SnapshotsTests.swift -o "$test_dir/SnapshotsTests"
+"$test_dir/SnapshotsTests"
+xcrun swiftc Sources/StorageScanner.swift Tests/DirectoryMeasurementTests.swift -o "$test_dir/DirectoryMeasurementTests"
+"$test_dir/DirectoryMeasurementTests"
 "$runtime" -I -B -m unittest discover -s Tests/Migration -p 'test_*.py' -v

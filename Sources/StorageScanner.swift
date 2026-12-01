@@ -1,7 +1,14 @@
 import Darwin
 import Foundation
 
+struct MeasuredDirectory: Codable {
+    let path: String
+    let allocated: Int64
+    let logical: Int64
+}
+
 struct DiskUsage {
+    var directories: [MeasuredDirectory]?
     var allocatedBytes: Int64 = 0
     var logicalBytes: Int64 = 0
     var itemCount = 0
@@ -28,9 +35,16 @@ final class StorageScanner {
         var children: [String: Exclusion] = [:]
     }
 
+    private struct ChildStart {
+        let name: String
+        let allocatedBefore: Int64
+        let logicalBefore: Int64
+    }
+
     private struct DirectoryFrame {
         let stream: UnsafeMutablePointer<DIR>
         let exclusion: Exclusion?
+        let childStart: ChildStart?
     }
 
     private var seen: Set<FileIdentity> = []
@@ -42,6 +56,7 @@ final class StorageScanner {
     func measure(
         path: String,
         excluding: Set<String> = [],
+        trackDirectories: Bool = false,
         isCancelled: () -> Bool = { false },
         progress: ((Int) -> Void)? = nil
     ) -> DiskUsage {
@@ -65,6 +80,10 @@ final class StorageScanner {
         let rules = Self.exclusions(for: root, paths: excluding)
         guard rules?.omit != true else { return usage }
 
+        if trackDirectories && (rootInfo.st_mode & S_IFMT) == S_IFDIR {
+            usage.directories = []
+        }
+        let prefix = root == "/" ? "/" : root + "/"
         var stack: [DirectoryFrame] = []
         // Keep only the current depth of directory descriptors open. Directory
         // streams must also be closed when cancellation unwinds the traversal.
@@ -73,11 +92,16 @@ final class StorageScanner {
         func account(_ info: stat, name: UnsafePointer<CChar>, parent: Int32, rule: Exclusion?) {
             let identity = FileIdentity(info)
             guard seen.insert(identity).inserted else { return }
+            let isDirectory = (info.st_mode & S_IFMT) == S_IFDIR
+            var child: ChildStart?
+            if isDirectory && stack.count == 1 && usage.directories != nil, let childName = String(validatingUTF8: name) {
+                child = ChildStart(name: childName, allocatedBefore: usage.allocatedBytes, logicalBefore: usage.logicalBytes)
+            }
             usage.itemCount += 1
             usage.logicalBytes += max(0, info.st_size)
             usage.allocatedBytes += max(0, info.st_blocks) * 512
             if usage.itemCount.isMultiple(of: 512) { progress?(usage.itemCount) }
-            guard (info.st_mode & S_IFMT) == S_IFDIR else { return }
+            guard isDirectory else { return }
 
             let descriptor = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             guard descriptor >= 0 else {
@@ -92,7 +116,7 @@ final class StorageScanner {
                 usage.skippedCount += 1
                 return
             }
-            stack.append(DirectoryFrame(stream: stream, exclusion: rule))
+            stack.append(DirectoryFrame(stream: stream, exclusion: rule, childStart: child))
         }
 
         root.withCString { account(rootInfo, name: $0, parent: AT_FDCWD, rule: rules) }
@@ -104,6 +128,18 @@ final class StorageScanner {
             errno = 0
             guard let entry = readdir(frame.stream) else {
                 if errno != 0 { usage.skippedCount += 1 }
+                // Depth-first traversal keeps every byte attributed to this child adjacent.
+                if let child = frame.childStart, let count = usage.directories?.count {
+                    if count < 1024 {
+                        let directory = MeasuredDirectory(path: prefix + child.name,
+                            allocated: usage.allocatedBytes - child.allocatedBefore,
+                            logical: usage.logicalBytes - child.logicalBefore)
+                        usage.directories?.append(directory)
+                    } else {
+                        // A partial list would report spurious changes on the next scan.
+                        usage.directories = nil
+                    }
+                }
                 closedir(frame.stream)
                 stack.removeLast()
                 continue

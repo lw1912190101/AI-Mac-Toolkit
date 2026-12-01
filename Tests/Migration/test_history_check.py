@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 from pathlib import Path
 import shutil
@@ -25,7 +26,7 @@ class HistoryTest(unittest.TestCase):
 
     def test_committed_wal_only_and_relocatable(self):
         source = self.root / "source.sqlite"
-        with sqlite3.connect(str(source)) as live:
+        with contextlib.closing(sqlite3.connect(str(source))) as live, live:
             live.execute("PRAGMA journal_mode=wal")
             live.execute("CREATE TABLE threads(id TEXT, archived INT)")
             live.commit()
@@ -61,7 +62,7 @@ class HistoryTest(unittest.TestCase):
         transcript = self.ag / "brain" / "abc" / ".system_generated" / "logs"
         transcript.mkdir(parents=True)
         (transcript / "transcript.jsonl").write_text("{}\n")
-        with sqlite3.connect(str(conv / "abc.db")) as con:
+        with contextlib.closing(sqlite3.connect(str(conv / "abc.db"))) as con, con:
             con.execute("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_payload BLOB)")
             con.execute("INSERT INTO steps VALUES(1, NULL)")
         report = self.scan()
@@ -75,7 +76,7 @@ class HistoryTest(unittest.TestCase):
 
     def test_invalid_wal_and_orphan(self):
         p = self.codex / "state_5.sqlite"
-        with sqlite3.connect(str(p)) as con:
+        with contextlib.closing(sqlite3.connect(str(p))) as con, con:
             con.execute("CREATE TABLE threads(id TEXT)")
         Path(str(p) + "-wal").write_bytes(b"invalid wal header")
         with self.assertRaises(HistoryError):
@@ -93,11 +94,11 @@ class HistoryTest(unittest.TestCase):
 
     def test_id_check_not_just_count(self):
         p = self.codex / "state_5.sqlite"
-        with sqlite3.connect(str(p)) as con:
+        with contextlib.closing(sqlite3.connect(str(p))) as con, con:
             con.execute("CREATE TABLE threads(id TEXT)")
             con.execute("INSERT INTO threads VALUES('x')")
         report = self.scan()
-        with sqlite3.connect(str(p)) as con:
+        with contextlib.closing(sqlite3.connect(str(p))) as con, con:
             con.execute("UPDATE threads SET id='y'")
         self.assertNotEqual(report, self.scan())
 

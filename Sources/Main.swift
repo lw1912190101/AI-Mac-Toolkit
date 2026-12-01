@@ -200,7 +200,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             startScan()
         case "scan": startScan()
         case "cancel":
-            current?.cancel()
+            guard current?.cancel() == true else { return }
             current = nil
             event("cancel", true)
         case "add": chooseDirectory()
@@ -212,7 +212,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
             startScan()
         case "reveal":
             guard let path = body["value"] as? String,
-                  report?.apps.contains(where: { $0.paths.contains(where: { $0.path == path }) }) == true else { return }
+                  report?.apps.contains(where: { app in
+                      app.paths.contains { root in
+                          root.path == path || root.directories?.contains(where: { $0.path == path }) == true
+                      }
+                  }) == true else { return }
             if FileManager.default.fileExists(atPath: path) {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
             } else {
@@ -246,8 +250,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
                     self.event("progress", Update(name: name, done: done, count: count))
                 }
             }
+            guard var finished = result, token.finish() else { return }
+            do {
+                finished.snapshot = try SnapshotStore().record(finished)
+            } catch {
+                finished.snapshotError = true
+            }
+            let completed = finished
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.current === token, var result else { return }
+                guard let self, self.current === token else { return }
+                var result = completed
                 for index in result.apps.indices {
                     let paths = result.apps[index].paths
                     if let app = paths.first(where: { $0.category == StorageCategory.application.rawValue && ($0.path as NSString).pathExtension.lowercased() == "app" }) {

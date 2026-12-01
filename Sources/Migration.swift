@@ -32,7 +32,7 @@ private enum Page: String, CaseIterable, Identifiable {
         case .backup: return "在旧 Mac 上，把应用、本机数据和项目保存到加密磁盘映像。"
         case .verify: return "逐文件检查备份内容。将映像复制到新 Mac 后，也可以在这里复核。"
         case .restore: return "在新 Mac 上选择映像，核对项目及目标路径，然后恢复。"
-        case .history: return "查看本机的恢复事务，撤销一次恢复，或处理意外中断。"
+        case .history: return "查看迁移验收报告、核对聊天和附件，或处理本机的恢复事务。"
         }
     }
 }
@@ -59,6 +59,24 @@ private struct RestorePlan: Identifiable {
     let summary: String
 }
 
+private struct AcceptanceCount: Decodable {
+    let app: String
+    let label: String
+    let source, image, target: Int?
+}
+
+private struct AcceptanceReport: Identifiable, Decodable {
+    let id, status: String
+    let created: TimeInterval
+    let source, image, target, saved: TimeInterval?
+    let rows: [AcceptanceCount]
+    let notes: [String]
+    let editable: Bool
+    let checks: [String: String]
+    let samples: [String: String]
+    let revision: Int
+}
+
 private func backendResult(_ data: Data) -> [String: Any]? {
     (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
 }
@@ -80,6 +98,7 @@ private final class Migration: ObservableObject {
     @Published private(set) var projectCandidates = [String]()
     @Published var scanSummary = ""
     @Published var historySummary = ""
+    @Published private(set) var reports = [AcceptanceReport]()
     @Published var notices = [Page: Notice]()
     @Published var passwordPrompt: PasswordPrompt?
     @Published var plan: RestorePlan?
@@ -99,6 +118,15 @@ private final class Migration: ObservableObject {
         run("status", title: "读取本机恢复记录") { [weak self] ok, summary in
             if ok { self?.historySummary = summary }
             else { self?.notices[.history] = Notice(title: "无法读取记录", detail: summary, isError: true) }
+        }
+    }
+
+    func saveChecks(_ report: AcceptanceReport, _ checks: [String: String]) {
+        let args: [String: Any] = ["transaction_id": report.id, "revision": report.revision, "checks": checks]
+        run("save_acceptance", title: "保存人工验收记录", args: args) { [weak self] ok, summary in
+            if ok { self?.historySummary = summary }
+            self?.notices[.history] = Notice(title: ok ? "验收结果已保存" : "无法保存验收结果",
+                detail: ok ? "手动检查结果已保存到这台 Mac 的恢复记录。" : summary, isError: !ok)
         }
     }
 
@@ -196,8 +224,11 @@ private final class Migration: ObservableObject {
         managementAction = nil
         let title = action == "undo" ? "撤销上次恢复" : "修复中断事务"
         run(action, title: title) { [weak self] ok, detail in
-            self?.notices[.history] = Notice(title: ok ? "操作已完成" : "操作未完成", detail: detail, isError: !ok)
+            let notice = Notice(title: ok ? "操作已完成" : "操作未完成", detail: detail, isError: !ok)
             self?.historySummary = ""
+            self?.reports = []
+            self?.status()
+            self?.notices[.history] = notice
         }
     }
 
@@ -239,6 +270,7 @@ private final class Migration: ObservableObject {
             var result: (Bool, String)?
             var previewToken: String?
             var candidatePaths = [String]()
+            var reports: [AcceptanceReport]?
             func redact(_ message: String) -> String {
                 password.isEmpty ? message : message.replacingOccurrences(of: password, with: "••••")
             }
@@ -249,6 +281,14 @@ private final class Migration: ObservableObject {
                     DispatchQueue.main.async { self.logs.append(safe) }
                 } else if let ok = obj["ok"] as? Bool {
                     result = (ok, redact(displayText(obj[ok ? "summary" : "error"])))
+                    if ok && (action == "status" || action == "save_acceptance") {
+                        do {
+                            let data = try JSONSerialization.data(withJSONObject: obj["reports"] ?? [])
+                            reports = try JSONDecoder().decode([AcceptanceReport].self, from: data)
+                        } catch {
+                            result = (false, "验收记录格式无效，请检查本机恢复记录。")
+                        }
+                    }
                     previewToken = obj["preview_token"] as? String
                     if action == "scan", let paths = obj["project_candidates"] as? [String] {
                         candidatePaths = paths.filter { $0.hasPrefix("/") }
@@ -281,12 +321,14 @@ private final class Migration: ObservableObject {
             let final = result ?? (false, "内置程序未返回完整的操作结果。请查看日志。")
             let token = previewToken
             let candidates = candidatePaths
+            let receivedReports = reports
             DispatchQueue.main.async {
                 if action == "scan" {
                     let included = Set(self.projects.map { $0.standardizedFileURL.path })
                     self.projectCandidates = final.0 ? Set(candidates).subtracting(included).sorted() : []
                 }
                 if action == "preview" { self.lastPreviewToken = token }
+                if let receivedReports = receivedReports, final.0 { self.reports = receivedReports }
                 if let held = self.activity { ProcessInfo.processInfo.endActivity(held) }
                 self.activity = nil
                 self.busy = false
@@ -383,6 +425,126 @@ private struct ProjectPicker: View {
                 }.keyboardShortcut(.defaultAction).disabled(selection.isEmpty)
             }
         }.padding(24).frame(width: 550, height: 435)
+    }
+}
+
+private func reportTime(_ timestamp: TimeInterval) -> String {
+    Date(timeIntervalSince1970: timestamp).formatted(date: .numeric, time: .shortened)
+}
+
+private struct AcceptanceDetail: View {
+    let report: AcceptanceReport
+    let busy: Bool
+    let save: ([String: String]) -> Void
+    @State private var checks: [String: String]
+    private let items = [("recent", "在原应用打开一条最近的聊天"),
+                         ("archived", "打开一条归档聊天，查看历史消息"),
+                         ("attachment", "从原会话打开一个附件")]
+
+    init(report: AcceptanceReport, busy: Bool, save: @escaping ([String: String]) -> Void) {
+        self.report = report
+        self.busy = busy
+        self.save = save
+        _checks = State(initialValue: report.checks)
+    }
+
+    @ViewBuilder private func number(_ value: Int?) -> some View {
+        Text(value.map(String.init) ?? "—").monospacedDigit()
+            .frame(minWidth: 48, alignment: .trailing)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !report.rows.isEmpty {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 7) {
+                    GridRow {
+                        Text("统计项目").fontWeight(.semibold)
+                        Text("旧 Mac").gridColumnAlignment(.trailing)
+                        Text("映像").gridColumnAlignment(.trailing)
+                        Text("新 Mac").gridColumnAlignment(.trailing)
+                    }
+                    Divider()
+                    ForEach(Array(report.rows.enumerated()), id: \.offset) { _, row in
+                        GridRow {
+                            Text(row.app + " · " + row.label)
+                            number(row.source)
+                            number(row.image)
+                            number(row.target)
+                        }
+                    }
+                }.font(.callout)
+                Text("— 表示该阶段没有测量值。新 Mac 一栏记录恢复时通过核验的结果。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                if let t = report.source { Text("旧 Mac 备份时盘点　" + reportTime(t)) }
+                if let t = report.image { Text("只读映像核验　" + reportTime(t)) }
+                if let t = report.target { Text("目标文件安装后核验　" + reportTime(t)) }
+            }.font(.caption).foregroundStyle(.secondary)
+            ForEach(report.notes, id: \.self) { note in
+                Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if report.editable || report.saved != nil {
+                Divider()
+                Text("在原应用中手动验收").font(.headline)
+                ForEach(items, id: \.0) { key, label in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Picker(label, selection: Binding(get: { checks[key] ?? "pending" },
+                                                     set: { checks[key] = $0 })) {
+                            Text("待检查").tag("pending")
+                            Text("已打开").tag("passed")
+                            Text("发现问题").tag("issue")
+                            Text("不适用").tag("na")
+                        }.pickerStyle(.menu)
+                        if key != "attachment" {
+                            Text(report.samples[key] ?? "请在原应用中自行选择一条对应的聊天。")
+                                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                        }
+                    }
+                }.disabled(!report.editable || busy)
+                HStack {
+                    if report.editable {
+                        Button("保存检查结果") {
+                            save(Dictionary(uniqueKeysWithValues: items.map { ($0.0, checks[$0.0] ?? "pending") }))
+                        }.disabled(busy)
+                    }
+                    if let saved = report.saved {
+                        Text("上次保存 " + reportTime(saved)).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct AcceptancePanel: View {
+    @ObservedObject var model: Migration
+    @State private var selectedID = ""
+
+    var body: some View {
+        PanelBox {
+            HStack {
+                Label("迁移验收报告", systemImage: "checklist").font(.headline)
+                Spacer()
+                Button("刷新") { model.status() }.disabled(model.busy)
+            }
+            if let report = model.reports.first(where: { $0.id == selectedID }) ?? model.reports.first {
+                if model.reports.count > 1 {
+                    Picker("恢复事务", selection: Binding(get: { report.id }, set: { selectedID = $0 })) {
+                        ForEach(model.reports) { item in
+                            Text(reportTime(item.created) + " · " + item.status + " · " + item.id.suffix(4)).tag(item.id)
+                        }
+                    }.disabled(model.busy)
+                } else {
+                    Text(reportTime(report.created) + " · " + report.status).font(.callout)
+                }
+                AcceptanceDetail(report: report, busy: model.busy) { model.saveChecks(report, $0) }
+                    .id("\(report.id)-\(report.revision)-\(report.editable)-\(report.status)")
+            } else {
+                Text(model.busy ? "正在读取本机报告…" : "完成一次恢复后，可在这里核对三阶段的记录并保存人工检查结果。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
     }
 }
 
@@ -585,17 +747,19 @@ private struct MigrationView: View {
             }.buttonStyle(.borderedProminent).controlSize(.large).disabled(model.busy)
         }
         if isRestore {
+            if model.notices[.restore]?.isError == false {
+                Button("打开迁移验收报告") { model.page = .history; model.status() }.disabled(model.busy)
+            }
             Label("两台 Mac 的账户名或项目路径不同时，请在预览中核对路径，并在恢复后打开原有项目与聊天确认。", systemImage: "info.circle")
                 .font(.callout).foregroundStyle(.secondary)
         }
     }
 
     @ViewBuilder private var historyView: some View {
+        AcceptancePanel(model: model)
         PanelBox {
             HStack {
                 Label("本机恢复记录", systemImage: "clock").font(.headline)
-                Spacer()
-                Button("刷新") { model.status() }.disabled(model.busy)
             }
             Text(model.historySummary.isEmpty ? "点击刷新可查看当前记录。" : model.historySummary)
                 .font(.callout).textSelection(.enabled)

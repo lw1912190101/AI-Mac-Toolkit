@@ -17,6 +17,7 @@ import unicodedata
 import uuid
 
 from archive_engine import copy_tree, verify_archive, verify_tree
+from acceptance import CHECK_KEYS, CHECK_VALUES
 
 
 class RestoreError(RuntimeError):
@@ -260,14 +261,45 @@ def _summarize(journal):
             preserved[name] = str(hold / "after-restore")
     return {"transaction_id": tid, "status": journal["status"],
             "created": journal["created"], "backup_paths": backups,
-            "preserved_paths": preserved,
+            "preserved_paths": preserved, "acceptance": journal.get("acceptance"),
             "targets": {name: entry["target"] for name, entry in journal["entries"].items()}}
+
+
+def _listed(state):
+    records = []
+    newer_targets = set()
+    for journal in reversed(_journals(state)):
+        record = _summarize(journal)
+        roots = {_absolute(value) for value in record["targets"].values()}
+        record["superseded"] = any(_overlap(a, b) for a in roots for b in newer_targets)
+        if record["status"] == "committed" or record["status"] in _ACTIVE:
+            newer_targets.update(roots)
+        records.append(record)
+    return records
 
 
 def list_restores(state_dir):
     """Most recent first; pending records can be passed to recover_pending."""
+    return _listed(_state_path(state_dir))
+
+
+def save_acceptance_checks(state_dir, tid, revision, checks):
+    """Serialize manual observations with restore, rollback and other reviewers."""
+    if (not isinstance(checks, dict) or set(checks) != CHECK_KEYS
+            or any(not isinstance(v, str) or v not in CHECK_VALUES for v in checks.values())):
+        raise RestoreError("请为三项人工验收分别选择有效结果。")
     state = _state_path(state_dir)
-    return [_summarize(j) for j in reversed(_journals(state))]
+    with _lock(state):
+        journal = _load(state, tid)
+        reports = _listed(state)
+        entry = next(r for r in reports if r["transaction_id"] == tid)
+        report = journal.get("acceptance")
+        if (journal["status"] != "committed" or entry["superseded"] or not report or not report.get("target")):
+            raise RestoreError("该事务没有可验收的已核验目标，或目标已切换。请刷新记录。")
+        if type(revision) is not int or revision != report["revision"]:
+            raise RestoreError("验收记录已更新，请刷新后再保存。")
+        report.update(checks=checks, revision=revision + 1, saved=time.time())
+        _save(state, journal)
 
 
 def _reverse_entry(journal, name, targets):
@@ -359,7 +391,7 @@ def recover_pending(targets, state_dir, log=print):
 
 
 def restore_archive(archive, targets, state_dir, allow_replace=False, log=print,
-                    before_commit=None, *, after_install=None, verified_manifest=None):
+                    before_commit=None, *, after_install=None, verified_manifest=None, acceptance=None):
     """Returns transaction id and locations of preserved original roots."""
     state = _state_path(state_dir)
     manifest, paths, preview = _prepare(archive, targets, state, log, verified_manifest)
@@ -376,6 +408,8 @@ def restore_archive(archive, targets, state_dir, allow_replace=False, log=print,
             raise RestoreError("预检后目标位置出现了数据，请重新确认。")
         journal = {"version": 1, "id": tid, "created": time.time(), "status": "staging",
                    "entries": entries}
+        if acceptance is not None:
+            journal["acceptance"] = dict(acceptance)
         _save(state, journal)
         try:
             for name, dest in paths.items():
@@ -410,7 +444,9 @@ def restore_archive(archive, targets, state_dir, allow_replace=False, log=print,
                 log(f"正在核验已安装的数据 {name}…")
                 verify_tree(dest, manifest["roots"][name])
             if after_install is not None:
-                after_install(paths)
+                target_stage = after_install(paths)
+                if acceptance is not None:
+                    journal["acceptance"]["target"] = target_stage
             journal["status"] = "committed"
             _save(state, journal)
         except BaseException as failure:

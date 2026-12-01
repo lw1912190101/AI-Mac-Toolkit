@@ -6,6 +6,7 @@ struct MeasuredPath: Codable {
     let allocated: Int64
     let logical: Int64
     let skipped: Int
+    var directories: [MeasuredDirectory]? = nil
 }
 
 struct MeasuredApp: Codable {
@@ -26,22 +27,36 @@ struct ScanResult: Codable {
     let date: Double
     var apps: [MeasuredApp]
     let supported: [String]
+    var snapshot: SnapshotComparison? = nil
+    var snapshotError: Bool? = nil
 }
 
 final class ScanToken: @unchecked Sendable {
     private let lock = NSLock()
-    private var stopped = false
+    private enum State { case running, cancelled, completed }
+    private var state = State.running
 
     var cancelled: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return stopped
+        return state == .cancelled
     }
 
-    func cancel() {
+    @discardableResult
+    func cancel() -> Bool {
+        transition(to: .cancelled)
+    }
+
+    func finish() -> Bool {
+        transition(to: .completed)
+    }
+
+    private func transition(to newState: State) -> Bool {
         lock.lock()
-        stopped = true
-        lock.unlock()
+        defer { lock.unlock() }
+        guard state == .running else { return false }
+        state = newState
+        return true
     }
 }
 
@@ -82,12 +97,13 @@ enum Measurement {
                 let prefix = path == "/" ? "/" : path + "/"
                 let nested = Set(roots.filter { $0 != path && $0.hasPrefix(prefix) })
                 progress(product.name, finished, rootCount)
-                let usage = scanner.measure(path: path, excluding: nested, isCancelled: { token.cancelled })
+                let usage = scanner.measure(path: path, excluding: nested, trackDirectories: root.category != StorageCategory.application.rawValue,
+                                            isCancelled: { token.cancelled })
                 if token.cancelled || usage.cancelled { return nil }
                 if usage.exists || usage.skippedCount > 0 {
                     paths.append(MeasuredPath(path: path, category: root.category,
                                               allocated: usage.allocatedBytes, logical: usage.logicalBytes,
-                                              skipped: usage.skippedCount))
+                                              skipped: usage.skippedCount, directories: usage.directories))
                 }
                 finished += 1
             }

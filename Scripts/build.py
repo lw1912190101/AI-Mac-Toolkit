@@ -196,7 +196,7 @@ def archive_bundle(app, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default="1.1.0", help="Numeric MAJOR.MINOR.PATCH")
+    parser.add_argument("--version", default="1.2.0", help="Numeric MAJOR.MINOR.PATCH")
     parser.add_argument("--repository", default=os.getenv("GITHUB_REPOSITORY", ""), help="GitHub OWNER/REPO")
     args = parser.parse_args()
     if not re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", args.version, re.ASCII):

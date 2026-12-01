@@ -16,6 +16,7 @@
 <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
 <symbol id="folder" viewBox="0 0 24 24"><path d="M3 18V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
 <symbol id="drive" viewBox="0 0 24 24"><path d="m5 5-3 9v4a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-4l-3-9H5Zm-3 9h20m-5 3h1"/></symbol>
+<symbol id="history" viewBox="0 0 24 24"><path d="M3.5 9A8.5 8.5 0 1 1 4 16M3.5 4.5V9H8M12 7.5V12l3.4 2.2"/></symbol>
 </defs></svg>
 <main>
   <section class="heading"><div><h1>空间概览</h1><div id="status" role="status">正在准备本机扫描…</div></div>
@@ -25,16 +26,23 @@
     <div class="breakdown"><div class="breakdown-title">占用构成<button id="info" class="icon-btn" aria-label="查看统计说明" title="统计说明"><svg><use href="#info-mark"/></svg></button></div>
     <div id="overall-bar" class="bar overall"></div><div id="legend"></div></div>
   </section>
+  <section class="snapshot-card" aria-labelledby="snapshot-title">
+    <div class="snapshot-heading"><div class="snapshot-heading-left"><span class="snapshot-mark"><svg aria-hidden="true"><use href="#history"/></svg></span><div><h2 id="snapshot-title">占用变化</h2><div id="snapshot-dates"></div></div></div>
+      <div id="snapshot-total" hidden></div></div>
+    <div id="snapshot-body"></div>
+  </section>
   <section class="inventory"><div class="inventory-toolbar"><div class="inventory-title"><h2>软件明细</h2><span id="app-count">—</span></div>
     <div class="filters"><label class="search"><svg><use href="#search"/></svg><input id="query" type="search" placeholder="搜索软件" aria-label="搜索软件"></label><label class="sort"><select id="sort" aria-label="软件排序"><option value="size">占用从大到小</option><option value="name">按名称排序</option></select><svg><use href="#down"/></svg></label></div></div>
     <div class="table"><div class="table-head row-grid"><span>软件名称</span><span>占用构成</span><span class="num" id="size-head">磁盘占用</span><span></span></div><div id="rows"></div></div>
   </section>
 </main>
 <dialog id="detail"><div class="dialog-top"><span>软件详情</span><button class="icon-btn close" aria-label="关闭详情"><svg><use href="#close"/></svg></button></div><div id="detail-body"></div></dialog>
+<dialog id="change-detail" aria-labelledby="change-detail-title"><div class="dialog-top"><span>快照对比</span><button class="icon-btn close" aria-label="关闭快照对比"><svg><use href="#close"/></svg></button></div><div id="change-detail-body"></div></dialog>
 <dialog id="help"><div class="dialog-top"><h2>统计说明</h2><button class="icon-btn close" aria-label="关闭说明"><svg><use href="#close"/></svg></button></div><div class="help-body">
 <h3>两种大小有什么区别？</h3><p>磁盘占用按文件系统分配的块数计算。逻辑大小按文件记录的长度计算。压缩文件和稀疏文件可能让两者相差很大。界面使用十进制单位，1 GB 等于 10 亿字节。</p>
 <h3>哪些目录会计入？</h3><p>扫描当前用户可访问的软件本体和已识别的数据位置。专用缓存、日志和模型目录单独归类，数据目录中的其他文件归入用户数据。项目目录与自定义模型库可用“添加目录”单独计量。</p>
 <h3>重复文件怎样计数？</h3><p>嵌套目录只统计一次。硬链接只计入首次遇到的位置。扫描保留符号链接本身的大小，跳过其目标。APFS 克隆文件可能共享数据块，因此合计值与实际可释放空间可能不同。</p>
+<h3>快照怎样比较？</h3><p>首次完成扫描时建立本机基线。后续扫描与上次快照比较，两次都能完整读取、统计范围一致的位置才会参与净变化计算。点开软件可查看各位置和有变化的一级子目录。</p>
 <h3>软件识别范围</h3><p id="supported"></p>
 </div></dialog>
 <div id="toast" role="status" hidden></div>

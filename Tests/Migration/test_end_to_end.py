@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Resources" / "Back
 import main
 import profiles
 from image_store import ImageError
-from restore_engine import list_restores
+from restore_engine import RestoreError, list_restores
 
 
 def put(path, content):
@@ -101,7 +102,10 @@ class MigrationEndToEnd(unittest.TestCase):
             old, new = base / "old-shortname", base / "new-shortname"
             cx_source, ag_source = fixture(old, "old-Mac")
             cx_dest, ag_dest = fixture(new, "new-Mac")
+            active = next((cx_source / "sessions").rglob("*.jsonl"))
+            active.rename(active.with_name(active.name.replace("rollout-", "rollout-2026-12-01T10-20-30-")))
             source_cx, source_ag = fingerprints(cx_source), fingerprints(ag_source)
+            sqlite_times = {p.name: p.stat().st_mtime_ns for p in cx_source.glob("state_5.sqlite*")}
             before_cx, before_ag = fingerprints(cx_dest), fingerprints(ag_dest)
             imported = old / "其他项目/实验"
             put(imported / "project.yaml", "project: integration-test")
@@ -124,6 +128,7 @@ class MigrationEndToEnd(unittest.TestCase):
             self.assertIn("已保存", run("backup", old, **shared)["summary"])
             self.assertEqual(fingerprints(cx_source), source_cx)
             self.assertEqual(fingerprints(ag_source), source_ag)
+            self.assertEqual(sqlite_times, {p.name: p.stat().st_mtime_ns for p in cx_source.glob("state_5.sqlite*")})
             with self.assertRaises(ImageError):
                 run("verify", new, image=image, password="wrong passphrase")
             verified = run("verify", new, **shared)["summary"]
@@ -162,6 +167,29 @@ class MigrationEndToEnd(unittest.TestCase):
             self.assertEqual(values(next((ag_dest / "conversations").glob("*.db")), "SELECT content FROM steps"),
                              [("old-Mac-antigravity-turn",)])
             record = list_restores(profiles.state_dir(new))[0]
+            report = run("status", new)["reports"][0]
+            self.assertTrue(report["editable"])
+            self.assertTrue(report["source"] <= report["image"] <= report["target"])
+            self.assertIn("2026-12-01 10:20:30", report["samples"]["recent"])
+            self.assertNotIn("archived", report["samples"])
+            for label in ("常规会话记录文件（JSONL）", "归档会话记录文件（JSONL）", "附件目录中的普通文件"):
+                row = next(r for r in report["rows"] if r["app"] == "Codex" and r["label"] == label)
+                self.assertEqual([row[k] for k in ("source", "image", "target")], [1, 1, 1])
+            self.assertFalse(any(r["app"] == "Antigravity" and "附件" in r["label"] for r in report["rows"]))
+            serialized = json.dumps(report, ensure_ascii=False)
+            for private in ("图表.bin", "old-Mac", str(old), shared["password"], "00000000-0000-4000"):
+                self.assertNotIn(private, serialized)
+            check_args = dict(transaction_id=report["id"], revision=0,
+                              checks={"recent": "passed", "archived": "na", "attachment": "issue"})
+            self.assertEqual(run("save_acceptance", new, **check_args)["reports"][0]["revision"], 1)
+            with self.assertRaisesRegex(RestoreError, "已更新"):
+                run("save_acceptance", new, **check_args)
+            # A fresh interpreter simulates relaunch without pointing HOME at real data.
+            restart = subprocess.run([sys.executable, "-IB", "-c",
+                "import json,sys; sys.path.insert(0,sys.argv[1]); import main; "
+                "print(json.dumps(main.dispatch('status',{},home=sys.argv[2])['reports'][0]))",
+                str(Path(main.__file__).parent), str(new)], check=True, capture_output=True)
+            self.assertEqual(json.loads(restart.stdout)["checks"], check_args["checks"])
             self.assertEqual(fingerprints(Path(record["backup_paths"]["codex_home"])), before_cx)
             self.assertEqual(fingerprints(Path(record["backup_paths"]["ag_app"])), before_ag)
             self.assertEqual((new / "Applications/Codex.app/Contents/fixture.txt").read_text(),
@@ -177,6 +205,11 @@ class MigrationEndToEnd(unittest.TestCase):
             self.assertTrue((Path(record["preserved_paths"]["codex_home"]) /
                              "sessions/new-after-restore.jsonl").exists())
             self.assertIn("已撤销", run("status", new)["summary"])
+            historical = run("status", new)["reports"][0]
+            self.assertEqual(historical["checks"], check_args["checks"])
+            self.assertFalse(historical["editable"])
+            with self.assertRaises(RestoreError):
+                run("save_acceptance", new, **dict(check_args, revision=1))
             self.assertIn("没有", run("recover", new)["summary"])
             self.assertEqual(fingerprints(cx_source), source_cx)
             self.assertEqual(fingerprints(ag_source), source_ag)
