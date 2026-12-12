@@ -91,6 +91,51 @@ class ArchiveTests(unittest.TestCase):
         manifest = engine.verify_archive(self.archive, log=lambda _:None)
         self.assertEqual(len(manifest["roots"]["file"]), 1)
 
+    def test_setgid_repair_is_limited_to_newly_copied_directories(self):
+        directory = self.src / "protocol"
+        directory.mkdir()
+        directory.chmod(0o2775)
+        (directory / "keep").write_bytes(b"data")
+        expected = engine.scan_tree(self.src)
+        copied = self.base / "copy"
+        engine.copy_tree(self.src, copied)
+        target = copied / "protocol"
+        target.chmod(0o775)
+        with self.assertRaisesRegex(engine.ArchiveError, "2775.*0775"):
+            engine.verify_tree(copied, expected)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o775)
+        engine.verify_staged_copy(copied, expected)
+        engine.verify_tree(copied, expected)
+        target.chmod(0o700)
+        with self.assertRaisesRegex(engine.ArchiveError, "2775.*0700"):
+            engine.verify_staged_copy(copied, expected)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o700)
+        target.chmod(0o775)
+        (target / "keep").write_bytes(b"edit")
+        with self.assertRaisesRegex(engine.ArchiveError, "SHA-256"):
+            engine.verify_staged_copy(copied, expected)
+        engine.verify_tree(self.src, expected)
+
+    def test_fast_staging_uses_only_metadata(self):
+        self.pack()
+        root = self.archive / "payload" / "codex"
+        file = root / self.file.name
+        with patch.object(engine, "_filehash", side_effect=AssertionError("read file body")):
+            entries = engine.read_manifest(self.archive)["roots"]["codex"]
+            file.write_bytes(b"X" * file.stat().st_size)
+            engine.verify_staged_copy(root, entries, metadata_only=True)
+            file.write_bytes(b"short")
+            with self.assertRaisesRegex(engine.ArchiveError, "大小"):
+                engine.verify_staged_copy(root, entries, metadata_only=True)
+            file.write_bytes(self.file.read_bytes())
+            (root / "link.jsonl").unlink()
+            (root / "link.jsonl").symlink_to("/other")
+            with self.assertRaisesRegex(engine.ArchiveError, "链接"):
+                engine.verify_staged_copy(root, entries, metadata_only=True)
+            (self.archive / "complete.sha256").write_bytes(b"invalid")
+            with self.assertRaisesRegex(engine.ArchiveError, "完整性"):
+                engine.read_manifest(self.archive)
+
     def test_corrupt_same_length(self):
         self.pack()
         p = self.archive / "payload" / "codex" / self.file.name

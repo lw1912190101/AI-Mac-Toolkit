@@ -47,7 +47,7 @@ def _filehash(fd):
         digest.update(block)
 
 
-def _scan_at(parent_fd, name, relative, entries, skipped_sockets):
+def _scan_at(parent_fd, name, relative, entries, skipped_sockets, copied_dir_modes, metadata_only):
     info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     mode = info.st_mode
     if stat.S_ISSOCK(mode) and skipped_sockets is not None:
@@ -55,6 +55,9 @@ def _scan_at(parent_fd, name, relative, entries, skipped_sockets):
         return
     entry = {"path": relative, "mode": stat.S_IMODE(mode)}
     entries.append(entry)
+    if metadata_only and stat.S_ISREG(mode):
+        entry.update(type="file", size=info.st_size)
+        return
     if stat.S_ISLNK(mode):
         entry.update(type="link", target=os.readlink(name, dir_fd=parent_fd))
     elif stat.S_ISREG(mode) or stat.S_ISDIR(mode):
@@ -64,9 +67,14 @@ def _scan_at(parent_fd, name, relative, entries, skipped_sockets):
             _unchanged(info, os.fstat(fd), relative)
             if stat.S_ISDIR(mode):
                 entry["type"] = "dir"
+                desired = copied_dir_modes.get(relative)
+                if desired is not None and entry["mode"] == desired & ~stat.S_ISGID:
+                    os.fchmod(fd, desired)
+                    info = os.fstat(fd)
+                    entry["mode"] = stat.S_IMODE(info.st_mode)
                 for child in sorted(os.listdir(fd)):
                     child_path = child if relative == "." else relative + "/" + child
-                    _scan_at(fd, child, child_path, entries, skipped_sockets)
+                    _scan_at(fd, child, child_path, entries, skipped_sockets, copied_dir_modes, metadata_only)
             else:
                 entry.update(type="file", size=info.st_size, sha256=_filehash(fd))
             _unchanged(info, os.fstat(fd), relative)
@@ -85,13 +93,13 @@ def _real_root(path):
     return path
 
 
-def scan_tree(path, skipped_sockets=None):
-    """Hash a real file or directory. Never dereference entries within the tree."""
+def scan_tree(path, skipped_sockets=None, *, copied_dir_modes=None, metadata_only=False):
+    """Inventory a real file or directory without following links inside the tree."""
     path = _real_root(path)
     parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     entries = []
     try:
-        _scan_at(parent, path.name, ".", entries, skipped_sockets)
+        _scan_at(parent, path.name, ".", entries, skipped_sockets, copied_dir_modes or {}, metadata_only)
     finally:
         os.close(parent)
     if entries[0]["type"] not in ("file", "dir"):
@@ -104,18 +112,40 @@ def verify_tree(path, expected_entries):
     _compare_tree(path, scan_tree(path), expected_entries)
 
 
-def _compare_tree(path, actual, expected_entries):
+def verify_staged_copy(path, expected_entries, *, metadata_only=False):
+    """Restore directory setgid stripped by ditto, only on the newly copied tree."""
+    modes = {item["path"]: item["mode"] for item in expected_entries
+             if item["type"] == "dir" and item["mode"] & stat.S_ISGID}
+    actual = scan_tree(path, copied_dir_modes=modes, metadata_only=metadata_only)
+    _compare_tree(path, actual, expected_entries, metadata_only=metadata_only)
+
+
+def _compare_tree(path, actual, expected_entries, *, metadata_only=False):
     if actual == expected_entries:
         return
     if not isinstance(expected_entries, list):
         raise ArchiveError("文件清单格式无效。")
     for current, expected in zip(actual, expected_entries):
+        if metadata_only and isinstance(expected, dict) and expected.get("type") == "file":
+            expected = expected.copy()
+            expected.pop("sha256", None)
         if current != expected:
             suspect = expected.get("path") if isinstance(expected, dict) else None
+            if suspect == current["path"]:
+                if expected.get("type") != current["type"]:
+                    difference = "条目类型不同"
+                elif type(expected.get("mode")) is int and expected["mode"] != current["mode"]:
+                    difference = f"权限应为 {expected['mode']:04o}，实际为 {current['mode']:04o}"
+                elif current["type"] == "file":
+                    difference = "文件大小或属性不同" if metadata_only else "文件大小或 SHA-256 不一致"
+                else:
+                    difference = "链接目标或清单属性不一致"
+                raise ArchiveError(f"文件校验失败：{Path(path).name} 下的 {suspect[:500]!r}（{difference}）。")
             raise ArchiveError(f"文件校验失败：{Path(path).name} 下的 {str(suspect)[:500]!r}"
                                f"（实际位置 {current['path']!r}）。")
-    raise ArchiveError(f"{Path(path).name} 的文件清单数量不符："
-                       f"应有 {len(expected_entries)} 项，实际 {len(actual)} 项。")
+    if len(actual) != len(expected_entries):
+        raise ArchiveError(f"{Path(path).name} 的文件清单数量不符："
+                           f"应有 {len(expected_entries)} 项，实际 {len(actual)} 项。")
 
 
 def _related_paths(first, second):
@@ -186,8 +216,8 @@ def _check_directory(path):
         raise ArchiveError(f"归档目录缺失或被替换：{path.name}")
 
 
-def verify_archive(archive, log=print):
-    """Check a completed bundle before using it. Return its verified manifest."""
+def read_manifest(archive):
+    """Read the sealed inventory without reading file bodies in the payload."""
     archive = Path(archive).absolute()
     try:
         _check_directory(archive)
@@ -209,8 +239,25 @@ def verify_archive(archive, log=print):
         if contents != set(roots):
             raise ArchiveError("归档中的项目与清单不符，请确认传输完整。")
         for key, entries in roots.items():
+            _real_root(payload / key)
+            if not isinstance(entries, list) or not entries or any(
+                    not isinstance(entry, dict) or entry.get("type") not in ("file", "link", "dir")
+                    or not isinstance(entry.get("path"), str) or type(entry.get("mode")) is not int
+                    or (entry["type"] == "file" and
+                        (type(entry.get("size")) is not int or entry["size"] < 0))
+                    for entry in entries):
+                raise ArchiveError(f"归档文件清单格式无效：{key}")
+        return manifest
+    except (OSError, ValueError, RecursionError) as error:
+        raise ArchiveError(f"无法校验归档：{error}") from error
+
+
+def verify_archive(archive, log=print):
+    manifest = read_manifest(archive)
+    try:
+        for key, entries in manifest["roots"].items():
             log(f"校验归档：{key}")
-            verify_tree(payload / key, entries)
+            verify_tree(Path(archive) / "payload" / key, entries)
         return manifest
     except (OSError, ValueError, RecursionError) as error:
         raise ArchiveError(f"无法校验归档：{error}") from error
@@ -267,7 +314,7 @@ def create_archive(destination, roots, metadata, log=print, before_seal=None, sk
                 copy_tree(source, payload / key, skipped[key])
             else:
                 copy_tree(source, payload / key)
-            verify_tree(payload / key, manifest["roots"][key])
+            verify_staged_copy(payload / key, manifest["roots"][key])
         # A writer may have modified an earlier project while a later one
         # was copied. Re-read all source hashes before publishing the bundle.
         for key, source in source_paths.items():

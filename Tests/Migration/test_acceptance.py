@@ -80,6 +80,8 @@ class AcceptanceTests(unittest.TestCase):
             meta = {"profile_version": 1, "source_home": str(self.source), "source_arch": "test", "omissions": []}
             def seal(payload, info):
                 info["history"] = inspect_history(payload, self.quiet)
+                for folder in ("sessions", "archived_sessions"):
+                    del info["history"]["codex_home"][folder]["compressed"]
             with new_image(image, 4096, phrase, self.quiet) as mount:
                 create_archive(mount / INNER, self.roots, meta, log=self.quiet, before_seal=seal)
             target_cx, _ = fixture(self.target, "fixture-new")

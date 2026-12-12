@@ -4,6 +4,8 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+private typealias ViewState<Value> = SwiftUI.State<Value>
+
 private let migrationGreen = Color(red: 21 / 255, green: 89 / 255, blue: 68 / 255)
 private let migrationAccent = Color(nsColor: NSColor(name: nil) { appearance in
     if appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua {
@@ -53,10 +55,9 @@ private struct PasswordPrompt: Identifiable {
 
 private struct RestorePlan: Identifiable {
     let id = UUID()
-    let file: URL
-    let password: String
-    let token: String
+    let filename: String
     let summary: String
+    let input: FileHandle
 }
 
 private struct AcceptanceCount: Decodable {
@@ -102,8 +103,8 @@ private final class Migration: ObservableObject {
     @Published var notices = [Page: Notice]()
     @Published var passwordPrompt: PasswordPrompt?
     @Published var plan: RestorePlan?
+    @Published var quickRestore = true
     @Published var managementAction: String?
-    private var lastPreviewToken: String?
     private var activity: NSObjectProtocol?
 
     func scan() {
@@ -200,24 +201,22 @@ private final class Migration: ObservableObject {
                                                detail: detail, isError: !ok)
             }
         case .preview:
-            run("preview", title: "正在核验并准备恢复预览", args: args) { [weak self] ok, detail in
-                if ok, let token = self?.lastPreviewToken, !token.isEmpty {
-                    self?.plan = RestorePlan(file: prompt.file, password: password, token: token, summary: detail)
-                } else {
-                    self?.notices[.restore] = Notice(title: "恢复预检未通过",
-                                                    detail: ok ? "预检凭据缺失，请重新选择映像。" : detail, isError: true)
-                }
+            var request = args
+            request["quick_restore"] = quickRestore
+            let title = quickRestore ? "正在读取备份清单" : "正在核验并准备恢复预览"
+            run("review_restore", title: title, args: request) { [weak self] ok, detail in
+                self?.notices[.restore] = Notice(title: ok ? "目标数据已恢复" : "恢复未完成", detail: detail, isError: !ok)
+                self?.historySummary = ""
             }
         }
     }
 
-    func install(_ preview: RestorePlan) {
+    func respond(_ preview: RestorePlan, confirmed: Bool) {
+        guard plan?.id == preview.id else { return }
         plan = nil
-        let args: [String: Any] = ["image": preview.file.path, "password": preview.password, "allow_replace": true, "preview_token": preview.token]
-        run("restore", title: "正在恢复并核验目标数据", args: args) { [weak self] ok, detail in
-            self?.notices[.restore] = Notice(title: ok ? "目标数据已恢复" : "恢复未完成", detail: detail, isError: !ok)
-            self?.historySummary = ""
-        }
+        taskLabel = confirmed ? (quickRestore ? "正在复制数据并调整索引" : "正在恢复并核验目标数据") : "正在关闭只读映像"
+        if confirmed { try? preview.input.write(contentsOf: Data("RESTORE\n".utf8)) }
+        try? preview.input.close()
     }
 
     func manage(_ action: String) {
@@ -252,6 +251,7 @@ private final class Migration: ObservableObject {
         input.append(0x0A)
         let data = input
         let password = args["password"] as? String ?? ""
+        let filename = URL(fileURLWithPath: args["image"] as? String ?? "").lastPathComponent
         busy = true
         taskLabel = title
         logs = []
@@ -268,7 +268,7 @@ private final class Migration: ObservableObject {
             process.standardOutput = reader
             process.standardError = reader
             var result: (Bool, String)?
-            var previewToken: String?
+            var cancelled = false
             var candidatePaths = [String]()
             var reports: [AcceptanceReport]?
             func redact(_ message: String) -> String {
@@ -279,8 +279,15 @@ private final class Migration: ObservableObject {
                 if let text = obj["log"] as? String {
                     let safe = redact(text)
                     DispatchQueue.main.async { self.logs.append(safe) }
+                } else if action == "review_restore", let summary = obj["review"] as? String {
+                    let review = RestorePlan(filename: filename, summary: redact(summary), input: writer.fileHandleForWriting)
+                    DispatchQueue.main.async {
+                        self.taskLabel = "等待确认恢复范围"
+                        self.plan = review
+                    }
                 } else if let ok = obj["ok"] as? Bool {
                     result = (ok, redact(displayText(obj[ok ? "summary" : "error"])))
+                    cancelled = ok && obj["cancelled"] as? Bool == true
                     if ok && (action == "status" || action == "save_acceptance") {
                         do {
                             let data = try JSONSerialization.data(withJSONObject: obj["reports"] ?? [])
@@ -289,7 +296,6 @@ private final class Migration: ObservableObject {
                             result = (false, "验收记录格式无效，请检查本机恢复记录。")
                         }
                     }
-                    previewToken = obj["preview_token"] as? String
                     if action == "scan", let paths = obj["project_candidates"] as? [String] {
                         candidatePaths = paths.filter { $0.hasPrefix("/") }
                     }
@@ -298,8 +304,8 @@ private final class Migration: ObservableObject {
             do {
                 try process.run()
                 do { try writer.fileHandleForWriting.write(contentsOf: data) }
-                catch { /* The exit status or final JSON below describes an early exit. */ }
-                try? writer.fileHandleForWriting.close()
+                catch { try? writer.fileHandleForWriting.close() }
+                if action != "review_restore" { try? writer.fileHandleForWriting.close() }
                 var buffer = Data()
                 while true {
                     let chunk = reader.fileHandleForReading.availableData
@@ -319,7 +325,8 @@ private final class Migration: ObservableObject {
                 result = (false, "无法启动内置迁移程序。" + error.localizedDescription)
             }
             let final = result ?? (false, "内置程序未返回完整的操作结果。请查看日志。")
-            let token = previewToken
+            try? writer.fileHandleForWriting.close()
+            let wasCancelled = cancelled && final.0
             let candidates = candidatePaths
             let receivedReports = reports
             DispatchQueue.main.async {
@@ -327,13 +334,14 @@ private final class Migration: ObservableObject {
                     let included = Set(self.projects.map { $0.standardizedFileURL.path })
                     self.projectCandidates = final.0 ? Set(candidates).subtracting(included).sorted() : []
                 }
-                if action == "preview" { self.lastPreviewToken = token }
+                if action == "review_restore" { self.plan = nil }
                 if let receivedReports = receivedReports, final.0 { self.reports = receivedReports }
                 if let held = self.activity { ProcessInfo.processInfo.endActivity(held) }
                 self.activity = nil
                 self.busy = false
                 self.taskLabel = ""
-                complete(final.0, final.1)
+                if wasCancelled { self.logs.append(final.1) }
+                else { complete(final.0, final.1) }
             }
         }
     }
@@ -343,8 +351,8 @@ private struct PasswordSheet: View {
     let prompt: PasswordPrompt
     let cancel: () -> Void
     let submit: (String) -> Void
-    @State private var password = ""
-    @State private var confirmation = ""
+    @ViewState private var password = ""
+    @ViewState private var confirmation = ""
     @FocusState private var focused: Bool
     private var creating: Bool { prompt.operation == .backup }
     private var valid: Bool { !password.isEmpty && (!creating || password == confirmation) }
@@ -387,7 +395,7 @@ private struct ProjectPicker: View {
     let candidates: [String]
     let dismiss: () -> Void
     let add: ([URL]) -> Void
-    @State private var selection = Set<String>()
+    @ViewState private var selection = Set<String>()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -436,7 +444,7 @@ private struct AcceptanceDetail: View {
     let report: AcceptanceReport
     let busy: Bool
     let save: ([String: String]) -> Void
-    @State private var checks: [String: String]
+    @ViewState private var checks: [String: String]
     private let items = [("recent", "在原应用打开一条最近的聊天"),
                          ("archived", "打开一条归档聊天，查看历史消息"),
                          ("attachment", "从原会话打开一个附件")]
@@ -519,7 +527,7 @@ private struct AcceptanceDetail: View {
 
 private struct AcceptancePanel: View {
     @ObservedObject var model: Migration
-    @State private var selectedID = ""
+    @ViewState private var selectedID = ""
 
     var body: some View {
         PanelBox {
@@ -550,9 +558,9 @@ private struct AcceptancePanel: View {
 
 private struct MigrationView: View {
     @ObservedObject var model: Migration
-    @State private var showLog = false
-    @State private var showScanDetails = false
-    @State private var showProjectPicker = false
+    @ViewState private var showLog = false
+    @ViewState private var showScanDetails = false
+    @ViewState private var showProjectPicker = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -648,19 +656,21 @@ private struct MigrationView: View {
             .sheet(item: $model.plan) { plan in
                 VStack(alignment: .leading, spacing: 15) {
                     Label("确认恢复范围", systemImage: "externaldrive.badge.checkmark").font(.title2.bold())
-                    Text(plan.file.lastPathComponent).foregroundStyle(.secondary)
+                    Text(plan.filename).foregroundStyle(.secondary)
                     ScrollView {
                         Text(plan.summary).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                     }.padding(12).frame(maxHeight: .infinity).background(Color(nsColor: .controlBackgroundColor),
                                                                        in: RoundedRectangle(cornerRadius: 8))
-                    Text("确认后会保存目标位置现有数据，并切换为备份中的数据。请继续保持两个应用退出。")
+                    Text(model.quickRestore
+                         ? "快速恢复会保留目标原数据，跳过逐文件内容校验。请保持相关应用退出。"
+                         : "确认后会保存目标位置现有数据，并切换为备份中的数据。请保持相关应用退出。")
                         .font(.callout).foregroundStyle(.secondary)
                     HStack {
-                        Button("取消") { model.plan = nil }.keyboardShortcut(.cancelAction)
+                        Button("取消") { model.respond(plan, confirmed: false) }.keyboardShortcut(.cancelAction)
                         Spacer()
-                        Button("保留原数据并恢复") { model.install(plan) }.buttonStyle(.borderedProminent)
+                        Button("保留原数据并恢复") { model.respond(plan, confirmed: true) }.buttonStyle(.borderedProminent)
                     }
-                }.padding(24).frame(width: 575, height: 460)
+                }.padding(24).frame(width: 575, height: 460).interactiveDismissDisabled()
             }
             .alert(model.managementAction == "undo" ? "撤销上次恢复？" : "处理本机中断的事务？",
                    isPresented: Binding(get: { model.managementAction != nil }, set: { if !$0 { model.managementAction = nil } }),
@@ -742,6 +752,14 @@ private struct MigrationView: View {
                  ? "选择旧 Mac 创建的 .sparseimage 文件。预览会列出恢复位置和已有数据。"
                  : "选择旧 Mac 创建的 .sparseimage 文件，并输入备份密码。核验完成后会显示结果。")
                 .foregroundStyle(.secondary)
+            if isRestore {
+                Toggle("快速恢复", isOn: $model.quickRestore)
+                    .toggleStyle(.switch).disabled(model.busy)
+                Text(model.quickRestore
+                     ? "只读清单即可预览。复制后检查文件大小和目录结构，跳过内容校验与聊天盘点，无法发现大小不变的损坏。"
+                     : "完整恢复会逐文件校验内容，并核对聊天和附件数量。大型备份需要更长时间。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             Button(isRestore ? "选择映像并预览…" : "选择映像并核验…") {
                 model.chooseImage(isRestore ? .preview : .verify)
             }.buttonStyle(.borderedProminent).controlSize(.large).disabled(model.busy)
@@ -750,7 +768,8 @@ private struct MigrationView: View {
             if model.notices[.restore]?.isError == false {
                 Button("打开迁移验收报告") { model.page = .history; model.status() }.disabled(model.busy)
             }
-            Label("两台 Mac 的账户名或项目路径不同时，请在预览中核对路径，并在恢复后打开原有项目与聊天确认。", systemImage: "info.circle")
+            Label(model.quickRestore ? "账户名不同时会自动调整已识别的本地索引。恢复后请打开原应用抽查聊天、附件和项目。"
+                  : "账户名不同时会自动调整已识别的本地索引。预览可查看调整数量，恢复后请在验收报告中检查缺失路径。", systemImage: "info.circle")
                 .font(.callout).foregroundStyle(.secondary)
         }
     }

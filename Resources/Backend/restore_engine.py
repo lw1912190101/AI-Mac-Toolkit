@@ -16,7 +16,7 @@ import time
 import unicodedata
 import uuid
 
-from archive_engine import copy_tree, verify_archive, verify_tree
+from archive_engine import copy_tree, verify_archive, verify_staged_copy, verify_tree
 from acceptance import CHECK_KEYS, CHECK_VALUES
 
 
@@ -391,7 +391,8 @@ def recover_pending(targets, state_dir, log=print):
 
 
 def restore_archive(archive, targets, state_dir, allow_replace=False, log=print,
-                    before_commit=None, *, after_install=None, verified_manifest=None, acceptance=None):
+                    before_commit=None, *, prepare_stage=None, after_install=None, verified_manifest=None,
+                    acceptance=None, quick=False):
     """Returns transaction id and locations of preserved original roots."""
     state = _state_path(state_dir)
     manifest, paths, preview = _prepare(archive, targets, state, log, verified_manifest)
@@ -412,6 +413,7 @@ def restore_archive(archive, targets, state_dir, allow_replace=False, log=print,
             journal["acceptance"] = dict(acceptance)
         _save(state, journal)
         try:
+            staged = {}
             for name, dest in paths.items():
                 _plain_parents(dest)
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -419,10 +421,14 @@ def restore_archive(archive, targets, state_dir, allow_replace=False, log=print,
                 hold.mkdir(mode=0o700)
                 entries[name]["holding_identity"] = _dir_identity(hold)
                 _save(state, journal)
-                log(f"正在暂存并核验 {name}…")
+                log(f"正在复制 {name}…" if quick else f"正在暂存并核验 {name}…")
                 copy_tree(archive / "payload" / name, hold / "stage")
-                verify_tree(hold / "stage", manifest["roots"][name])
+                verify_staged_copy(hold / "stage", manifest["roots"][name], metadata_only=quick)
+                staged[name] = hold / "stage"
                 entries[name]["staged"] = _identity(hold / "stage")
+            expected = manifest["roots"]
+            if prepare_stage is not None:
+                expected = prepare_stage(staged, expected)
             if before_commit is not None:
                 before_commit()
             journal["status"] = "committing"
@@ -440,9 +446,10 @@ def restore_archive(archive, targets, state_dir, allow_replace=False, log=print,
                 _move(hold / "stage", dest)
                 entry["step"] = "installed"
                 _save(state, journal)
-            for name, dest in paths.items():
-                log(f"正在核验已安装的数据 {name}…")
-                verify_tree(dest, manifest["roots"][name])
+            if not quick:
+                for name, dest in paths.items():
+                    log(f"正在核验已安装的数据 {name}…")
+                    verify_tree(dest, expected[name])
             if after_install is not None:
                 target_stage = after_install(paths)
                 if acceptance is not None:

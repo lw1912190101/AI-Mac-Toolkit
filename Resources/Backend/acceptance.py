@@ -13,6 +13,7 @@ ROOT_NAMES = {
 }
 METRICS = {
     "active_logs": "常规会话记录文件（JSONL）", "archived_logs": "归档会话记录文件（JSONL）",
+    "active_zst": "常规压缩记录（JSONL.ZST）", "archived_zst": "归档压缩记录（JSONL.ZST）",
     "threads": "会话索引总行数", "archived_threads": "标记为归档的会话索引行",
     "conversation_files": "会话文件（DB / PB）", "summary_rows": "会话摘要索引行", "transcripts": "文字记录文件",
     "attachments": "附件目录中的普通文件", "attachment_rows": "附件索引行",
@@ -23,7 +24,7 @@ STATUS_LABELS = {"committed": "已完成", "undone": "已撤销", "aborted": "�
 CHECK_KEYS = {"recent", "archived", "attachment"}
 CHECK_VALUES = {"pending", "passed", "issue", "na"}
 ROLLOUT = re.compile(r"rollout-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})-"
-                     r"([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.jsonl", re.I)
+                     r"([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.jsonl(?:\.zst)?", re.I)
 
 
 def _raise(error):
@@ -86,6 +87,9 @@ def measure(paths, history):
         if "sessions" in entry:
             metrics["active_logs"] = entry["sessions"]["files"]["count"]
             metrics["archived_logs"] = entry["archived_sessions"]["files"]["count"]
+            for folder, metric in (("sessions", "active_zst"), ("archived_sessions", "archived_zst")):
+                if "compressed" in entry[folder]:
+                    metrics[metric] = entry[folder]["compressed"]["files"]["count"]
         if "conversations" in entry:
             metrics["conversation_files"] = entry["conversations"]["files"]["count"]
             metrics["transcripts"] = entry["transcripts"]["count"]
@@ -122,7 +126,12 @@ def check_source(meta, image):
     if type(stage.get("at")) not in (float, int) or not 0 < stage["at"] < 253402300800:
         raise ValueError("源机验收记录时间无效。")
     counts = stage.get("counts")
-    if counts != image["counts"] or any(type(n) is not int for row in counts.values() for n in row.values()):
+    expected = image["counts"]
+    if "sessions" in meta.get("history", {}).get("codex_home", {}) and "compressed" not in meta["history"]["codex_home"]["sessions"]:
+        expected = {key: dict(row) for key, row in expected.items()}
+        for metric in ("active_zst", "archived_zst"):
+            expected["codex_home"].pop(metric, None)
+    if counts != expected or any(type(n) is not int for row in counts.values() for n in row.values()):
         raise ValueError("映像中的可识别记录或附件数量与源机盘点不一致。")
     return {"at": stage["at"], "counts": counts}
 
@@ -150,9 +159,18 @@ def rows(report):
 
 def coverage(report):
     notes = []
+    if report.get("quick"):
+        notes.append("快速恢复未执行逐文件内容校验和聊天盘点。请在原应用中抽查聊天、附件和项目。")
+        notes.extend((report.get("target") or {}).get("path_notes", []))
+        if report["omissions"] or report["sockets"]:
+            notes.append(f"备份略过 {report['omissions']} 项受限数据和 {report['sockets']} 个运行时套接字。")
+        return notes
     if not report.get("source"):
         notes.append("此映像未保存独立的源机计数。旧版在加密映像内核验聊天清单，不能据此补填源机一栏。")
     data = report["image"]["counts"]
+    if "active_zst" in data.get("codex_home", {}) and report.get("source") and "active_zst" not in report["source"]["counts"].get("codex_home", {}):
+        notes.append("旧版备份未单列压缩记录，压缩文件数从映像开始核对。")
+    notes.extend((report.get("target") or {}).get("path_notes", []))
     if any(key.startswith("ag_") for key in data):
         notes.append("Antigravity 会话文件无法可靠区分常规与归档状态。")
     if any("threads" in metrics or "summary_rows" in metrics or "attachment_rows" in metrics for metrics in data.values()):

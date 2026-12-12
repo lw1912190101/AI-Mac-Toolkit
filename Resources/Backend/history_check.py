@@ -73,8 +73,9 @@ def _id(stem):
     return match.group(1).lower() if match else stem
 
 
-def _jsonl(directory):
+def session_inventory(directory):
     files, ids = [], []
+    compressed, compressed_ids = [], []
     if _directory(directory):
         def fail(error):
             raise error
@@ -82,12 +83,19 @@ def _jsonl(directory):
             for name in dirs:
                 _directory(Path(path) / name)
             for name in names:
-                if name.endswith(".jsonl"):
+                if name.endswith((".jsonl", ".jsonl.zst")):
                     file = Path(path) / name
                     _file(file)
-                    files.append(file.relative_to(directory).as_posix())
-                    ids.append(_id(file.stem))
-    return _file_inventory(files, ids)
+                    relative = file.relative_to(directory).as_posix()
+                    if name.endswith(".zst"):
+                        compressed.append(relative)
+                        compressed_ids.append(_id(name.removesuffix(".jsonl.zst")))
+                    else:
+                        files.append(relative)
+                        ids.append(_id(file.stem))
+    result = _file_inventory(files, ids)
+    result["compressed"] = _file_inventory(compressed, compressed_ids)
+    return result
 
 
 def _copy_private(src, dest):
@@ -165,7 +173,7 @@ def _database(path):
         raise HistoryError(f"无法核验聊天数据库 {path.name!r}：{exc}") from exc
 
 
-def _codex_dbs(directory, root, report):
+def _codex_dbs(directory, root, report, *, names_only=False):
     if not _directory(directory):
         return
     for p in sorted(directory.iterdir()):
@@ -176,15 +184,30 @@ def _codex_dbs(directory, root, report):
             if not _file(directory / name):
                 raise HistoryError(f"数据库主文件缺失：{name!r}")
         else:
-            report[p.relative_to(root).as_posix()] = _database(p)
+            report[p.relative_to(root).as_posix()] = None if names_only else _database(p)
+
+
+def relocation_indexes(staged):
+    indexes = {}
+    for key, root in staged.items():
+        dbs = {}
+        if key in ("codex_home", "codex_sqlite"):
+            _codex_dbs(root, root, dbs, names_only=True)
+            if key == "codex_home":
+                _codex_dbs(root / "sqlite", root, dbs, names_only=True)
+        elif key in _AG and _file(root / "conversation_summaries.db"):
+            dbs["conversation_summaries.db"] = None
+        if dbs:
+            indexes[key] = {"databases": dbs}
+    return indexes
 
 
 def _codex(root, key):
     dbs = {}
     report = {"databases": dbs}
     if key == "codex_home":
-        report["sessions"] = _jsonl(root / "sessions")
-        report["archived_sessions"] = _jsonl(root / "archived_sessions")
+        report["sessions"] = session_inventory(root / "sessions")
+        report["archived_sessions"] = session_inventory(root / "archived_sessions")
         _codex_dbs(root / "sqlite", root, dbs)
     _codex_dbs(root, root, dbs)
     return report
@@ -253,6 +276,9 @@ def human_summary(report):
             active = entry["sessions"]["files"]["count"]
             archived = entry["archived_sessions"]["files"]["count"]
             info.append(f"会话 JSONL {active} 个，归档 JSONL {archived} 个")
+            packed = entry["sessions"]["compressed"]["files"]["count"]
+            packed_archived = entry["archived_sessions"]["compressed"]["files"]["count"]
+            info.append(f"压缩 JSONL.ZST 常规 {packed} 个，归档 {packed_archived} 个")
         if "conversations" in entry:
             info.append(f"会话 DB/PB 文件 {entry['conversations']['files']['count']} 个，"
                         f"文字记录 {entry['transcripts']['count']} 份")
